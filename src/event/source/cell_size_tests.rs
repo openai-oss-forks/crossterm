@@ -124,6 +124,31 @@ fn partial_cell_size_report_preserves_exact_paste_at_every_split() {
 }
 
 #[test]
+fn cell_size_handling_preserves_short_modified_keys() {
+    let (mut source, mut writer) = source_with_input();
+    writer.write_all(b"\x1b[6").unwrap();
+    assert_eq!(
+        source.try_read(Some(Duration::from_millis(1))).unwrap(),
+        None
+    );
+    writer.write_all(b"A\x1b[1;6A\x1b[6P\x1b[6;20A").unwrap();
+    for code in [KeyCode::Up, KeyCode::Up, KeyCode::F(1)] {
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(1))).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                code,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ))))
+        );
+    }
+    // After the first semicolon, A interrupts a truncated report.
+    assert_eq!(
+        source.try_read(Some(Duration::from_millis(1))).unwrap(),
+        Some(key('A'))
+    );
+}
+
+#[test]
 fn cell_size_handling_preserves_escape_and_modified_page_down() {
     let (mut source, mut writer) = source_with_input();
     writer.write_all(b"\x1b\x1b[6;20;10t\x1b[6;5~").unwrap();

@@ -284,6 +284,10 @@ pub(crate) fn interrupted_cell_size_report(buffer: &[u8], next: u8) -> bool {
     if buffer != b"\x1b[6" && !buffer.starts_with(b"\x1b[6;") {
         return false;
     }
+    // Before the first semicolon, 6 can be xterm's Ctrl+Shift modifier.
+    if buffer == b"\x1b[6" && modified_key_code(next).is_some() {
+        return false;
+    }
     if buffer.len() >= 64 {
         return true;
     }
@@ -453,9 +457,16 @@ pub(crate) fn parse_csi_modifier_key_code(buffer: &[u8]) -> io::Result<Option<In
         } else {
             (KeyModifiers::NONE, KeyEventKind::Press)
         };
-    let key = buffer[buffer.len() - 1];
+    let keycode =
+        modified_key_code(buffer[buffer.len() - 1]).ok_or_else(could_not_parse_event_error)?;
+    let input_event = Event::Key(KeyEvent::new_with_kind(keycode, modifiers, kind));
 
-    let keycode = match key {
+    Ok(Some(InternalEvent::Event(input_event)))
+}
+
+/// Identifies modified cursor and function keys by the final byte of a CSI sequence.
+fn modified_key_code(final_byte: u8) -> Option<KeyCode> {
+    Some(match final_byte {
         b'A' => KeyCode::Up,
         b'B' => KeyCode::Down,
         b'C' => KeyCode::Right,
@@ -466,12 +477,8 @@ pub(crate) fn parse_csi_modifier_key_code(buffer: &[u8]) -> io::Result<Option<In
         b'Q' => KeyCode::F(2),
         b'R' => KeyCode::F(3),
         b'S' => KeyCode::F(4),
-        _ => return Err(could_not_parse_event_error()),
-    };
-
-    let input_event = Event::Key(KeyEvent::new_with_kind(keycode, modifiers, kind));
-
-    Ok(Some(InternalEvent::Event(input_event)))
+        _ => return None,
+    })
 }
 
 fn translate_functional_key_code(codepoint: u32) -> Option<(KeyCode, KeyEventState)> {
