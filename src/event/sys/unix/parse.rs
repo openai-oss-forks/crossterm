@@ -718,7 +718,12 @@ pub(crate) fn parse_csi_special_key_code(buffer: &[u8]) -> io::Result<Option<Int
     // xterm's modifyOtherKeys reports a key as `CSI 27 ; modifiers ; codepoint ~`. It carries the
     // same key as the `CSI codepoint ; modifiers u` form, so it is parsed as that form.
     if first == 27 {
-        let modifier_mask = next_parsed::<u8>(&mut split)?;
+        // Both protocols encode modifiers as 1 + a bitmask. xterm uses 8 for
+        // Meta, while Kitty uses 8 for Super and 32 for Meta.
+        let modifier_mask = match next_parsed::<u8>(&mut split)? {
+            mask @ 9..=16 => mask - 8 + 32,
+            mask => mask,
+        };
         let codepoint = next_parsed::<u32>(&mut split)?;
         if split.next().is_some() {
             return Err(could_not_parse_event_error());
@@ -1805,6 +1810,8 @@ mod tests {
         for (modify_other_keys, csi_u) in [
             (b"\x1B[27;2;13~".as_slice(), b"\x1B[13;2u".as_slice()),
             (b"\x1B[27;3;233~".as_slice(), b"\x1B[233;3u".as_slice()),
+            (b"\x1B[27;9;120~".as_slice(), b"\x1B[120;33u".as_slice()),
+            (b"\x1B[27;16;88~".as_slice(), b"\x1B[88;40u".as_slice()),
         ] {
             assert_eq!(
                 parse_event(modify_other_keys, false).unwrap(),
