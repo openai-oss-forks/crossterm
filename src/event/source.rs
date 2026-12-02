@@ -99,6 +99,10 @@ pub(crate) trait EventSource: Sync + Send {
     #[cfg(all(unix, feature = "event-stream"))]
     fn can_query(&self) -> bool;
 
+    /// Check for queued input before extending the cell reply's Escape window.
+    #[cfg(all(unix, feature = "event-stream"))]
+    fn prepare_cell_size_query(&mut self) -> bool;
+
     /// Give a possible OSC color prefix time to finish until the status reply.
     #[cfg(all(unix, feature = "event-stream"))]
     fn expect_color_replies(&mut self);

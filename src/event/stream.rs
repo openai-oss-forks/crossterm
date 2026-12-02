@@ -215,7 +215,7 @@ impl TerminalEventStream {
     /// arrive after this check. After returning false, the next stream poll can wake the
     /// caller to retry even if the completed frame was silently discarded.
     pub fn can_query(&self) -> bool {
-        self.check_query(|reader| reader.can_query())
+        self.stream.check_query(|reader| reader.can_query())
     }
 
     /// Prepare a batch ending in one mode 2031 status request.
@@ -227,7 +227,28 @@ impl TerminalEventStream {
     /// deadline or until all status replies arrive, whichever comes first.
     /// On failure, retry before the next stream poll as with [`Self::can_query`].
     pub fn prepare_color_query(&self) -> bool {
-        self.check_query(|reader| reader.prepare_color_query())
+        self.stream
+            .check_query(|reader| reader.prepare_color_query())
+    }
+
+    /// Prepare one cell-size query as for [`EventStream::prepare_cell_size_query`].
+    pub fn prepare_cell_size_query(&self) -> bool {
+        self.stream.prepare_cell_size_query()
+    }
+}
+
+#[cfg(unix)]
+impl EventStream {
+    /// Call before sending a CSI 16 t cell-size query. Send immediately on
+    /// success, or retry before the next stream poll on failure. An unread
+    /// or partial frame, including a paste, defers the query until the reader
+    /// reaches a boundary. Input can still arrive after this check.
+    ///
+    /// For two seconds or until the report arrives, a lone Escape gets up
+    /// to 125 ms to start a cell-size reply. Other typing releases the key.
+    /// Applications must still own their outstanding, untagged requests.
+    pub fn prepare_cell_size_query(&self) -> bool {
+        self.check_query(|reader| reader.prepare_cell_size_query())
     }
 
     fn check_query(
@@ -236,12 +257,12 @@ impl TerminalEventStream {
     ) -> bool {
         let ready = internal::try_lock_event_reader_for(Duration::ZERO)
             .is_some_and(|mut reader| check(&mut reader));
-        let worker = &self.stream.worker;
+        let worker = &self.worker;
         let was_waiting = worker.waiting_for_query.swap(!ready, Ordering::SeqCst);
         // An active worker may already be waiting for an event. Interrupt it once
         // so it can pick up the new goal before blocking on the next read.
         if !ready && !was_waiting && worker.active.load(Ordering::SeqCst) {
-            let _ = self.stream.poll_internal_waker.wake();
+            let _ = self.poll_internal_waker.wake();
         }
         ready
     }

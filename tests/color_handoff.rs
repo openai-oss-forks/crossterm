@@ -32,6 +32,15 @@ fn acknowledgement_and_paste_wait_for_completion() {
 }
 
 #[test]
+fn complete_input_after_the_acknowledgement_is_available_without_polling() {
+    let mut terminal = Terminal::start("same-read");
+    terminal.wait_for(b"\x1b[c");
+    terminal.write(b"\x1b[?1;2c\x1b[200~first-last\x1b[201~x");
+    terminal.wait_for(b"HANDOFF_SUCCESS");
+    assert!(terminal.child.wait().unwrap().success());
+}
+
+#[test]
 fn acknowledgement_and_partial_paste_timeout_can_resume() {
     let mut terminal = Terminal::start("timeout");
     terminal.wait_for(b"\x1b[c");
@@ -105,11 +114,14 @@ fn handoff_child() {
         )),
         _ => Event::Paste("first-last".into()),
     };
-    assert_eq!(event::read().unwrap(), expected);
-    assert_eq!(
-        event::read().unwrap(),
-        Event::Key(KeyCode::Char('x').into())
-    );
+    let read = || match case.as_str() {
+        "complete" | "same-read" => {
+            event::try_read().expect("decoded input must be queued at handoff")
+        }
+        _ => event::read().unwrap(),
+    };
+    assert_eq!(read(), expected);
+    assert_eq!(read(), Event::Key(KeyCode::Char('x').into()));
     assert!(!event::poll(Duration::ZERO).unwrap());
     crossterm::terminal::disable_raw_mode().unwrap();
     println!("HANDOFF_SUCCESS");

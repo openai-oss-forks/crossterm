@@ -278,6 +278,11 @@ impl EventSource for UnixInternalEventSource {
     }
 
     #[cfg(feature = "event-stream")]
+    fn prepare_cell_size_query(&mut self) -> bool {
+        self.can_query() && self.parser.expect_cell_size_reply()
+    }
+
+    #[cfg(feature = "event-stream")]
     fn finish_color_handoff(&mut self) {
         self.parser.finish_color_handoff();
     }
@@ -319,6 +324,8 @@ struct Parser {
     replayed_color_prefix: bool,
     #[cfg(feature = "event-stream")]
     color_queries: pending_escape::ColorQueries,
+    #[cfg(feature = "event-stream")]
+    cell_query: pending_escape::CellSizeQuery,
     startup_colors: pending_escape::StartupColors,
     discarded_sequence: Option<DiscardedSequence>,
 }
@@ -347,6 +354,8 @@ impl Default for Parser {
             replayed_color_prefix: false,
             #[cfg(feature = "event-stream")]
             color_queries: pending_escape::ColorQueries::default(),
+            #[cfg(feature = "event-stream")]
+            cell_query: pending_escape::CellSizeQuery::default(),
             startup_colors: pending_escape::StartupColors::default(),
             discarded_sequence: None,
         }
@@ -486,7 +495,7 @@ impl Parser {
             }
             let more = idx + 1 < buffer.len() || more;
 
-            self.interrupt_pending_osc(*byte);
+            self.interrupt_pending_reply(*byte);
 
             // A second Escape starts another input sequence. Emit the first one
             // without consuming the prefix of the next report.
@@ -544,7 +553,12 @@ impl Iterator for Parser {
     type Item = InternalEvent;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.internal_events.pop_front()
+        let event = self.internal_events.pop_front()?;
+        #[cfg(feature = "event-stream")]
+        if crate::event::read::is_cell_size_report(&event) {
+            self.cell_query = pending_escape::CellSizeQuery::default();
+        }
+        Some(event)
     }
 }
 

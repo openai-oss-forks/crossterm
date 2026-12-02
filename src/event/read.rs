@@ -132,6 +132,15 @@ impl InternalEventReader {
     }
 
     #[cfg(all(feature = "event-stream", unix))]
+    pub(crate) fn prepare_cell_size_query(&mut self) -> bool {
+        !self.events.iter().any(is_cell_size_report)
+            && self
+                .source
+                .as_mut()
+                .is_some_and(|source| source.prepare_cell_size_query())
+    }
+
+    #[cfg(all(feature = "event-stream", unix))]
     pub(crate) fn prepare_color_query(&mut self) -> bool {
         if !self.can_query() {
             return false;
@@ -151,7 +160,9 @@ impl InternalEventReader {
             .source
             .as_mut()
             .ok_or_else(|| io::Error::other("Failed to initialize input reader"))?;
-        while !source.can_query() {
+        // read_until returns already-decoded events before checking the
+        // boundary. Even a clean parser can hold keys from the marker's read.
+        loop {
             if timeout.elapsed() {
                 return Ok(false);
             }
@@ -833,6 +844,11 @@ mod tests {
         #[cfg(all(feature = "event-stream", unix))]
         fn can_query(&self) -> bool {
             self.events.is_empty()
+        }
+
+        #[cfg(all(feature = "event-stream", unix))]
+        fn prepare_cell_size_query(&mut self) -> bool {
+            self.can_query()
         }
 
         #[cfg(all(feature = "event-stream", unix))]
