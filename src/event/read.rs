@@ -86,6 +86,17 @@ impl InternalEventReader {
             .prepare_windows_input_handoff(timeout)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn try_prepare_windows_startup_handoff(&mut self) -> io::Result<bool> {
+        if !self.events.is_empty() || !self.skipped_events.is_empty() {
+            return Ok(false);
+        }
+        self.source
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Failed to initialize input reader"))?
+            .try_prepare_windows_startup_handoff()
+    }
+
     pub(crate) fn discard_buffered_input(&mut self) -> io::Result<InputDiscardStatus> {
         let source = self
             .source
@@ -532,6 +543,25 @@ mod tests {
         assert_eq!(reader.events, VecDeque::from([key]));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn startup_handoff_checks_both_reader_queues_and_lock_contention() {
+        let key = InternalEvent::Event(Event::Key(crate::event::KeyCode::Char('x').into()));
+        let mut reader = InternalEventReader {
+            events: VecDeque::new(),
+            source: Some(Box::new(FakeSource::with_events(&[]))),
+            skipped_events: vec![key.clone()],
+        };
+        assert!(!reader.try_prepare_windows_startup_handoff().unwrap());
+        reader.events.extend(reader.skipped_events.drain(..));
+        assert!(!reader.try_prepare_windows_startup_handoff().unwrap());
+        assert_eq!(reader.events.pop_front(), Some(key));
+        assert!(reader.try_prepare_windows_startup_handoff().unwrap());
+
+        let _guard = crate::event::internal::lock_event_reader();
+        assert!(!crate::event::try_prepare_windows_startup_handoff(Duration::ZERO).unwrap());
+    }
+
     #[test]
     #[cfg(unix)]
     fn test_discard_buffered_input_clears_all_event_queues() {
@@ -817,6 +847,11 @@ mod tests {
             _: Duration,
         ) -> io::Result<Option<crate::event::Win32InputMode>> {
             unreachable!()
+        }
+
+        #[cfg(windows)]
+        fn try_prepare_windows_startup_handoff(&mut self) -> io::Result<bool> {
+            Ok(self.events.is_empty())
         }
 
         fn discard_buffered_input(&mut self) -> super::InputDiscardStatus {

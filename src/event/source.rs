@@ -67,6 +67,9 @@ pub(crate) trait EventSource: Sync + Send {
         Ok(false)
     }
 
+    #[cfg(windows)]
+    fn try_prepare_windows_startup_handoff(&mut self) -> io::Result<bool>;
+
     #[cfg(unix)]
     fn expect_startup_color_replies(
         &mut self,

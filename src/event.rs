@@ -306,6 +306,22 @@ pub fn prepare_windows_input_handoff(timeout: Duration) -> std::io::Result<bool>
     }
 }
 
+/// Check whether a Windows startup screen has consumed all input before
+/// handing the terminal to a different reader.
+///
+/// Pause event streams first. The timeout applies only to acquiring the shared
+/// reader lock. This check preserves pending console records, partial frames
+/// and decoded events. An expired Escape also belongs to the current reader.
+/// On false, resume processing input and retry. New input can arrive after a
+/// successful check.
+#[cfg(windows)]
+pub fn try_prepare_windows_startup_handoff(lock_timeout: Duration) -> std::io::Result<bool> {
+    match internal::try_lock_event_reader_for(lock_timeout) {
+        Some(mut reader) => reader.try_prepare_windows_startup_handoff(),
+        None => Ok(false),
+    }
+}
+
 /// Default-color replies still outstanding when an external terminal probe stops reading.
 #[cfg(unix)]
 #[derive(Debug, Default, Clone, Copy)]

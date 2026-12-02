@@ -212,6 +212,13 @@ impl EventSource for WindowsEventSource {
         }
     }
 
+    fn try_prepare_windows_startup_handoff(&mut self) -> std::io::Result<bool> {
+        // A zero input budget checks the console without reading any records.
+        // Resolving an expired Escape can enqueue an event, so inspect this
+        // queue after the boundary check, under the same reader lock.
+        Ok(self.prepare_windows_input_handoff(Duration::ZERO)? && self.input.events.is_empty())
+    }
+
     fn discard_buffered_input(&mut self) -> InputDiscardStatus {
         self.surrogate_buffer = None;
         self.input.discard()

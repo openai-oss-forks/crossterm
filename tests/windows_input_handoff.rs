@@ -68,8 +68,10 @@ fn inject(input: &File, units: &[u16]) {
     let records: Vec<_> = units
         .iter()
         .map(|&unit| {
-            let mut record = INPUT_RECORD::default();
-            record.EventType = KEY_EVENT;
+            let mut record = INPUT_RECORD {
+                EventType: KEY_EVENT,
+                ..INPUT_RECORD::default()
+            };
             // SAFETY: this is a KEY_EVENT record, and its union storage is initialized.
             unsafe {
                 let key = record.Event.KeyEvent_mut();
@@ -173,6 +175,60 @@ fn delayed_paste_stays_with_original_reader() {
 
 #[test]
 #[serial_test::serial]
+fn startup_waits_for_the_reader_to_deliver_paste_and_following_keys() {
+    let Some(input) = console("startup_waits_for_the_reader_to_deliver_paste_and_following_keys")
+    else {
+        return;
+    };
+    prepare(&input);
+    begin_paste(&input);
+    let ready = || event::try_prepare_windows_startup_handoff(Duration::from_millis(10)).unwrap();
+    assert!(!ready());
+    inject_text(&input, "last\x1b[201~x");
+    assert!(!ready());
+    let mut unread = 0;
+    // SAFETY: input owns a console handle and unread points to writable storage.
+    assert_ne!(
+        unsafe { GetNumberOfConsoleInputEvents(input.as_raw_handle() as _, &mut unread) },
+        0
+    );
+    assert!(
+        unread > 0,
+        "startup must leave native records with the reader"
+    );
+    assert!(event::poll(Duration::from_millis(250)).unwrap());
+    assert!(!ready(), "poll queued a paste for the current reader");
+    assert_eq!(read_event(), Event::Paste("first\n\t\x07last".into()));
+    assert!(!ready(), "the source still holds the next key");
+    assert_eq!(
+        read_event(),
+        Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+    );
+    buffer_without_key();
+    assert!(ready());
+}
+
+#[test]
+#[serial_test::serial]
+fn startup_keeps_an_escape_decoded_by_the_boundary_check() {
+    let Some(input) = console("startup_keeps_an_escape_decoded_by_the_boundary_check") else {
+        return;
+    };
+    prepare(&input);
+    inject_text(&input, "\x1b");
+    buffer_without_key();
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(!event::try_prepare_windows_startup_handoff(Duration::ZERO).unwrap());
+    assert_eq!(
+        read_event(),
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+    );
+    buffer_without_key();
+    assert!(event::try_prepare_windows_startup_handoff(Duration::ZERO).unwrap());
+}
+
+#[test]
+#[serial_test::serial]
 fn timeout_retains_paste_for_retry() {
     let Some(input) = console("timeout_retains_paste_for_retry") else {
         return;
@@ -203,6 +259,7 @@ fn escape_and_surrogate_boundaries_are_preserved() {
     for vk in [0, 231] {
         inject_text(&input, &format!("\x1b[{vk};0;55357;1;0;1_"));
         assert!(!event::prepare_windows_input_handoff(Duration::from_millis(40)).unwrap());
+        assert!(!event::try_prepare_windows_startup_handoff(Duration::ZERO).unwrap());
         inject_text(&input, &format!("\x1b[{vk};0;56898;1;0;1_"));
         assert!(event::prepare_windows_input_handoff(Duration::from_millis(250)).unwrap());
         assert_eq!(
@@ -223,6 +280,7 @@ fn queued_escape_continuation_precedes_expiry() {
     buffer_without_key();
     std::thread::sleep(Duration::from_millis(40));
     inject_text(&input, "[200~kept\x1b[201~x");
+    assert!(!event::try_prepare_windows_startup_handoff(Duration::ZERO).unwrap());
     assert!(event::prepare_windows_input_handoff(Duration::from_millis(250)).unwrap());
     assert_eq!(read_event(), Event::Paste("kept".into()));
     assert_eq!(
