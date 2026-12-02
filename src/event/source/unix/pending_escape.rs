@@ -1,8 +1,8 @@
 //! A legacy Alt+] key and an OSC reply both begin with ESC ]. Use the Escape
 //! ambiguity window until a numeric selector and semicolon identify a reply.
 //! Replayed partial OSC 10/11 selectors get the reply budget across the
-//! startup-reader handoff. After the keyboard deadline, only an OSC
-//! selector can still claim a key held for a startup or live reply.
+//! startup-reader handoff. After the keyboard deadline, an outstanding
+//! startup register report can also claim its CSI prefix.
 //! Completed replies (including unsupported ones) still take the normal path.
 
 use std::time::{Duration, Instant};
@@ -14,6 +14,34 @@ use super::Parser;
 const ESCAPE_TIMEOUT: Duration = Duration::from_millis(20);
 // Match the foreground/background color query budget after the OSC header.
 const OSC_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+const REGISTER_ITEM: &[u8] = b"\x1b[?1;";
+const MAX_REGISTER_DIGITS: usize = 10;
+
+#[derive(Debug, Default)]
+pub(super) struct StartupColorRegisters {
+    deadline: Option<Instant>,
+    held_escape: Option<RegisterEscape>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RegisterEscape {
+    Registers,
+    RegistersOrColor,
+}
+
+fn continues_register_reply(input: &[u8], byte: u8) -> bool {
+    if REGISTER_ITEM.starts_with(input) && input.len() < REGISTER_ITEM.len() {
+        return REGISTER_ITEM[input.len()] == byte;
+    }
+    match input.strip_prefix(REGISTER_ITEM) {
+        Some([]) => matches!(byte, b'0'..=b'3'),
+        Some([b'0'..=b'3']) => byte == b';',
+        Some([b'1'..=b'3', b';', value @ ..]) => {
+            value.len() < MAX_REGISTER_DIGITS && byte.is_ascii_digit()
+        }
+        _ => false,
+    }
+}
 
 fn is_color_prefix(input: &[u8]) -> bool {
     !input.is_empty() && (b"\x1b]10;".starts_with(input) || b"\x1b]11;".starts_with(input))
@@ -87,6 +115,46 @@ impl StartupColors {
 }
 
 impl Parser {
+    pub(super) fn expect_startup_color_registers(&mut self, timeout: Option<Duration>) {
+        self.startup_registers = StartupColorRegisters {
+            deadline: timeout.map(|timeout| Instant::now() + timeout.min(OSC_REPLY_TIMEOUT)),
+            held_escape: None,
+        };
+    }
+
+    /// Consume a complete register report or release the byte that interrupts one.
+    pub(super) fn consume_color_register_byte(&mut self, byte: u8) -> bool {
+        if self.startup_registers.deadline.is_none() {
+            return false;
+        }
+        let params = self.buffer.strip_prefix(REGISTER_ITEM);
+        let complete = byte == b'S'
+            && match params {
+                Some([b'1'..=b'3']) => true,
+                Some([b'0'..=b'3', b';', value @ ..]) => {
+                    !value.is_empty()
+                        && value.len() <= MAX_REGISTER_DIGITS
+                        && value.iter().all(u8::is_ascii_digit)
+                }
+                _ => false,
+            };
+        let interrupted = match params {
+            // A DA1 or mode report can share the prefix up to the status.
+            Some(b"0") => !matches!(byte, b';' | b'c' | b'$' | b'0'..=b'9'),
+            Some([b'0', b';', value @ ..]) => {
+                value.iter().all(u8::is_ascii_digit)
+                    && (!byte.is_ascii_digit() || value.len() >= MAX_REGISTER_DIGITS)
+            }
+            _ => false,
+        };
+        if complete || interrupted {
+            self.startup_registers = StartupColorRegisters::default();
+            self.clear_pending_escape();
+            self.buffer.clear();
+        }
+        complete
+    }
+
     pub(super) fn buffer_startup_input(&mut self, buffer: &[u8]) {
         self.replayed_color_prefix = false;
         self.advance(buffer, true);
@@ -119,12 +187,15 @@ impl Parser {
                 OSC_REPLY_TIMEOUT
             }
             [0x1b] | [0x1b, b']', ..] => ESCAPE_TIMEOUT,
+            [0x1b, b'[', ..] if self.startup_registers.held_escape.is_some() => {
+                self.pending_escape_deadline = self.startup_registers.deadline;
+                return;
+            }
             _ => return,
         };
         self.pending_escape_deadline = Some(Instant::now() + delay);
     }
 
-    /// Return the latest deadline for a startup or live query that could match this prefix.
     fn color_reply_deadline(&self) -> Option<Instant> {
         let deadline = self.startup_colors.prefix_deadline(&self.buffer);
         #[cfg(feature = "event-stream")]
@@ -132,9 +203,21 @@ impl Parser {
         deadline
     }
 
+    /// Return the latest deadline for an outstanding reply that could match the prefix.
+    fn reply_deadline(&self) -> Option<Instant> {
+        let registers = self.startup_registers.deadline.filter(|deadline| {
+            *deadline > Instant::now()
+                && (self.buffer == b"\x1b"
+                    || (self.startup_registers.held_escape.is_some()
+                        && self.buffer.starts_with(b"\x1b[")))
+        });
+        self.color_reply_deadline().max(registers)
+    }
+
     pub(super) fn clear_pending_escape(&mut self) {
         self.pending_escape_deadline = None;
         self.startup_colors.held_key = None;
+        self.startup_registers.held_escape = None;
     }
 
     #[cfg(feature = "event-stream")]
@@ -142,6 +225,7 @@ impl Parser {
         self.color_queries = ColorQueries::default();
         // An ordered handoff marker also follows any outstanding startup replies.
         self.startup_colors = StartupColors::default();
+        self.startup_registers = StartupColorRegisters::default();
         // A key can follow the marker in the same read. Remove its query
         // extension without extending any existing key or OSC deadline.
         let previous = self.pending_escape_deadline;
@@ -149,19 +233,31 @@ impl Parser {
         self.pending_escape_deadline = previous.min(self.pending_escape_deadline);
     }
 
-    pub(super) fn interrupt_pending_osc(&mut self, byte: u8) {
+    pub(super) fn interrupt_pending_reply(&mut self, byte: u8) {
         if self.startup_colors.held_key.is_some() {
-            // After a keyboard timeout only an OSC selector can continue the
-            // prefix. This includes duplicate replies and other OSC commands.
+            if let Some(held) = self.startup_registers.held_escape {
+                if continues_register_reply(&self.buffer, byte) {
+                    if byte == b';' && self.buffer == b"\x1b[?1;0" {
+                        // The count selector owns the Escape. The remaining
+                        // bytes can now finish or cancel the report.
+                        self.clear_pending_escape();
+                    }
+                    return;
+                }
+                if matches!(held, RegisterEscape::Registers) {
+                    self.resolve_pending_escape();
+                    return;
+                }
+            }
+            // A numeric OSC selector can still claim the prefix. This
+            // includes duplicate replies and other OSC commands.
             match (self.buffer.as_slice(), byte) {
                 (b"\x1b", b']') | ([0x1b, b']', ..], b'0'..=b'9') => {}
-                ([0x1b, b']', _, ..], b';') => self.startup_colors.held_key = None,
+                ([0x1b, b']', _, ..], b';') => self.clear_pending_escape(),
                 _ => self.resolve_pending_escape(),
             }
         }
-        if self.buffer == b"\x1b"
-            && matches!(byte, 0x03 | 0x04)
-            && self.color_reply_deadline().is_some()
+        if self.buffer == b"\x1b" && matches!(byte, 0x03 | 0x04) && self.reply_deadline().is_some()
         {
             self.resolve_pending_escape();
         }
@@ -235,9 +331,22 @@ impl Parser {
 
     pub(super) fn finish_pending_escape(&mut self) -> Option<InternalEvent> {
         if self.pending_escape_expired() {
-            if let Some(deadline) = self.color_reply_deadline() {
+            if let Some(deadline) = self.reply_deadline() {
                 // The reader observed an idle gap. Remember the key it would
                 // have emitted, even if another fragment arrives before expiry.
+                if self.buffer == b"\x1b" {
+                    self.startup_registers.held_escape = self
+                        .startup_registers
+                        .deadline
+                        .filter(|deadline| *deadline > Instant::now())
+                        .map(|_| {
+                            if self.color_reply_deadline().is_some() {
+                                RegisterEscape::RegistersOrColor
+                            } else {
+                                RegisterEscape::Registers
+                            }
+                        });
+                }
                 self.startup_colors.held_key = Some(self.pending_key());
                 self.pending_escape_deadline = Some(deadline);
             } else {
@@ -256,7 +365,7 @@ mod tests {
 
     use super::*;
 
-    fn key(c: char, modifiers: KeyModifiers) -> InternalEvent {
+    pub(super) fn key(c: char, modifiers: KeyModifiers) -> InternalEvent {
         InternalEvent::Event(Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers)))
     }
 
@@ -562,12 +671,128 @@ mod startup_color_tests {
 
     use crate::event::{PendingColorReplies, source::EventSource, sys::unix::parse::parse_event};
 
+    use super::tests::key;
     use super::*;
 
     const FOREGROUND: PendingColorReplies = PendingColorReplies {
         foreground: true,
         background: false,
     };
+
+    #[test]
+    fn truncated_register_reply_preserves_every_typed_key() {
+        for prefix in [b"\x1b[?1;0".as_slice(), b"\x1b[?1;0;", b"\x1b[?1;0;409"] {
+            let mut parser = Parser::default();
+            parser.expect_startup_color_registers(Some(Duration::from_secs(2)));
+            parser.buffer_startup_input(prefix);
+            parser.buffer_external_input("blue lake 🦀".as_bytes());
+            let expected: Vec<_> = "blue lake 🦀"
+                .chars()
+                .map(|c| key(c, KeyModifiers::NONE))
+                .collect();
+            assert_eq!(parser.collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn primary_device_attributes_can_share_the_register_prefix() {
+        let mut parser = Parser::default();
+        parser.expect_startup_color_registers(Some(Duration::from_secs(2)));
+        parser.buffer_startup_input(b"\x1b[?1;0");
+        parser.buffer_external_input(b"c");
+        assert_eq!(parser.next(), parse_event(b"\x1b[?1;0c", false).unwrap());
+        assert!(parser.startup_registers.deadline.is_some());
+    }
+
+    #[test]
+    fn delayed_register_reply_after_lone_escape_does_not_become_input() {
+        let (mut reader, mut writer) = super::super::tests::source_with_input();
+        reader.expect_startup_color_registers(Some(Duration::from_secs(2)));
+        writer.write_all(b"Q\x1b").unwrap();
+        assert_eq!(
+            reader.try_read(Some(Duration::from_millis(100))).unwrap(),
+            Some(key('Q', KeyModifiers::NONE))
+        );
+        // Poll past the usual keyboard deadline before the rest of the reply arrives.
+        assert_eq!(reader.try_read(Some(ESCAPE_TIMEOUT * 3)).unwrap(), None);
+        writer.write_all(b"[?1;0;4096Sblue lake\x1b").unwrap();
+        for c in "blue lake".chars() {
+            assert_eq!(
+                reader.try_read(Some(Duration::from_millis(100))).unwrap(),
+                Some(key(c, KeyModifiers::NONE))
+            );
+        }
+        // A completed report no longer delays a genuine Escape.
+        assert_eq!(
+            reader.try_read(Some(Duration::from_millis(100))).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))
+        );
+        assert_eq!(reader.try_read(Some(Duration::ZERO)).unwrap(), None);
+    }
+
+    #[test]
+    fn unrelated_typing_releases_escape_after_a_possible_register_prefix() {
+        for (first, last) in [("[?1;", "x"), ("]10;", "text"), ("", "🦀")] {
+            let mut parser = Parser::default();
+            parser.expect_startup_color_registers(Some(Duration::from_secs(2)));
+            parser.buffer_external_input(b"\x1b");
+            parser.pending_escape_deadline = Some(Instant::now());
+            assert_eq!(parser.finish_pending_escape(), None);
+            parser.buffer_external_input(first.as_bytes());
+            parser.buffer_external_input(last.as_bytes());
+            let expected = std::iter::once(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))
+                .chain(
+                    first
+                        .chars()
+                        .chain(last.chars())
+                        .map(|c| key(c, KeyModifiers::NONE)),
+                )
+                .collect::<Vec<_>>();
+            assert_eq!(parser.collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn a_register_reply_does_not_renew_the_escape_hold() {
+        let mut parser = Parser::default();
+        parser.expect_startup_color_registers(Some(Duration::from_secs(2)));
+        parser.buffer_external_input(b"\x1b");
+        parser.pending_escape_deadline = Some(Instant::now());
+        assert_eq!(parser.finish_pending_escape(), None);
+        let expires = parser.pending_escape_deadline;
+
+        parser.buffer_external_input(b"[?1;");
+        assert_eq!(parser.pending_escape_deadline, expires);
+        parser.startup_registers.deadline = Some(Instant::now());
+        parser.pending_escape_deadline = Some(Instant::now());
+        assert_eq!(
+            parser.finish_pending_escape(),
+            Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))
+        );
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            "[?1;"
+                .chars()
+                .map(|c| key(c, KeyModifiers::NONE))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn armed_register_report_does_not_change_literal_paste() {
+        let mut parser = Parser::default();
+        parser.expect_startup_color_registers(Some(Duration::from_secs(2)));
+        parser.buffer_startup_input(b"\x1b[200~\x1b[?1;0;");
+        parser.buffer_external_input(b"4096S\x1b[201~");
+        assert_eq!(
+            parser.next(),
+            Some(InternalEvent::Event(Event::Paste(
+                "\x1b[?1;0;4096S".to_owned()
+            )))
+        );
+        assert_eq!(parser.next(), None);
+    }
 
     #[test]
     fn explicit_replay_respects_empty_and_expired_budgets() {

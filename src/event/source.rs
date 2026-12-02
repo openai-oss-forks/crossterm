@@ -76,6 +76,9 @@ pub(crate) trait EventSource: Sync + Send {
     }
 
     #[cfg(unix)]
+    fn expect_startup_color_registers(&mut self, _timeout: Option<Duration>) {}
+
+    #[cfg(unix)]
     fn buffer_input_with_pending_color_replies(
         &mut self,
         input: &[u8],

@@ -199,6 +199,10 @@ impl EventSource for UnixInternalEventSource {
         self.parser.startup_colors = pending_escape::StartupColors::new(pending, timeout);
     }
 
+    fn expect_startup_color_registers(&mut self, timeout: Option<Duration>) {
+        self.parser.expect_startup_color_registers(timeout);
+    }
+
     fn buffer_input_with_pending_color_replies(
         &mut self,
         input: &[u8],
@@ -280,6 +284,7 @@ struct Parser {
     #[cfg(feature = "event-stream")]
     color_queries: pending_escape::ColorQueries,
     startup_colors: pending_escape::StartupColors,
+    startup_registers: pending_escape::StartupColorRegisters,
     discarded_sequence: Option<DiscardedSequence>,
 }
 
@@ -308,6 +313,7 @@ impl Default for Parser {
             #[cfg(feature = "event-stream")]
             color_queries: pending_escape::ColorQueries::default(),
             startup_colors: pending_escape::StartupColors::default(),
+            startup_registers: pending_escape::StartupColorRegisters::default(),
             discarded_sequence: None,
         }
     }
@@ -446,7 +452,10 @@ impl Parser {
             }
             let more = idx + 1 < buffer.len() || more;
 
-            self.interrupt_pending_osc(*byte);
+            if self.consume_color_register_byte(*byte) {
+                continue;
+            }
+            self.interrupt_pending_reply(*byte);
 
             // A second Escape starts another input sequence. Emit the first one
             // without consuming the prefix of the next report.

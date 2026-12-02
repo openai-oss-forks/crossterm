@@ -44,16 +44,23 @@ impl Default for InternalEventReader {
 
 impl InternalEventReader {
     #[cfg(unix)]
-    pub(crate) fn buffer_input_with_pending_color_replies(
+    pub(crate) fn buffer_input_with_pending_startup_replies(
         &mut self,
         input: &[u8],
-        pending: super::PendingColorReplies,
+        pending: super::PendingStartupReplies,
         timeout: Duration,
     ) -> io::Result<()> {
-        self.source
+        let source = self
+            .source
             .as_mut()
-            .ok_or_else(|| io::Error::other("Failed to initialize input reader"))?
-            .buffer_input_with_pending_color_replies(input, pending, timeout, &mut self.events);
+            .ok_or_else(|| io::Error::other("Failed to initialize input reader"))?;
+        source.expect_startup_color_registers(pending.color_registers.then_some(timeout));
+        source.buffer_input_with_pending_color_replies(
+            input,
+            pending.colors,
+            timeout,
+            &mut self.events,
+        );
         Ok(())
     }
 

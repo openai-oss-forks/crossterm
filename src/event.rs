@@ -316,6 +316,16 @@ pub struct PendingColorReplies {
     pub background: bool,
 }
 
+/// Terminal replies still outstanding when a startup probe stops reading.
+#[cfg(unix)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PendingStartupReplies {
+    /// Outstanding OSC 10 and 11 replies.
+    pub colors: PendingColorReplies,
+    /// An XTSMGRAPHICS color-register reply (item 1) has not completed.
+    pub color_registers: bool,
+}
+
 /// Replay probe input and retain ownership of outstanding default-color replies.
 ///
 /// Pause all event streams first, as for [`buffer_input`]. `timeout` is the remaining
@@ -334,9 +344,32 @@ pub fn buffer_input_with_pending_color_replies(
     pending: PendingColorReplies,
     timeout: Duration,
 ) -> std::io::Result<()> {
+    buffer_input_with_pending_startup_replies(
+        input,
+        PendingStartupReplies {
+            colors: pending,
+            color_registers: false,
+        },
+        timeout,
+    )
+}
+
+/// Replay probe input and retain ownership of the requested startup replies.
+///
+/// Pause all event streams first, as for [`buffer_input`]. The remaining reply
+/// budget is capped at two seconds and does not restart on input. A matching
+/// reply retires its slot. Only an ambiguous Escape or Alt+] waits for a reply.
+/// After the ordinary keyboard timeout, unrelated input releases the original
+/// Escape and is decoded in order. This also works with empty replay input.
+#[cfg(unix)]
+pub fn buffer_input_with_pending_startup_replies(
+    input: &[u8],
+    pending: PendingStartupReplies,
+    timeout: Duration,
+) -> std::io::Result<()> {
     let start = std::time::Instant::now();
     let mut reader = internal::lock_event_reader();
-    reader.buffer_input_with_pending_color_replies(
+    reader.buffer_input_with_pending_startup_replies(
         input,
         pending,
         timeout.saturating_sub(start.elapsed()),
