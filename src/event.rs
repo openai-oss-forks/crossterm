@@ -357,13 +357,15 @@ pub enum InputDiscardStatus {
 
 /// Discard decoded user-input events while preserving incomplete escape-sequence boundaries.
 ///
-/// Decoded [`Event::CellSize`] reports are retained so their owners can retire outstanding queries.
+/// [`Event::CellSize`] reports are retained so their owners can retire outstanding queries.
+/// On Unix, a partial cell-size report can finish after the discard. The
+/// reader keeps its bounded prefix and delivers the resulting report.
 /// A false [`poll`] result may only mean it timed out acquiring the reader lock; a shutting-down
 /// event worker can still enqueue a reply before this operation acquires that lock.
 ///
 /// This does not flush the operating system's terminal input queue. Callers that need a clean
 /// input boundary should drain it through the event reader. If an incomplete bracketed paste or
-/// other control sequence is reported, its remaining bytes are discarded without producing events
+/// other control sequence is reported, its remaining bytes are discarded without producing user input
 /// until its closing marker arrives. Call this function again to determine whether it has finished.
 ///
 /// Drop or pause all active `EventStream`s and other blocking event-reader users before calling this

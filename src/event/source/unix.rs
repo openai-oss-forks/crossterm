@@ -29,6 +29,43 @@ enum DiscardedSequence {
 
 const SGR_MOUSE: &[u8] = b"\x1b[<";
 
+fn retain_report_prefix(buffer: &[u8]) -> bool {
+    // SGR parameters delimit a delayed NaN. Cell parameters can become a
+    // response that the owner of an outstanding query still needs.
+    buffer.starts_with(SGR_MOUSE) || crate::event::sys::unix::parse::is_cell_size_prefix(buffer)
+}
+
+/// The discard state machine still owns framing, including ambiguous CSI
+/// keys. Only return an event when a complete cell-size report matches.
+fn advance_discarded_cell_report(
+    buffer: &mut Vec<u8>,
+    sequence: DiscardedSequence,
+    byte: u8,
+) -> Option<crate::event::InternalEvent> {
+    use crate::event::sys::unix::parse::{
+        interrupted_cell_size_report, is_cell_size_prefix, parse_cell_size_report,
+    };
+
+    if matches!(sequence, DiscardedSequence::PasteStart(2)) && byte == b'6' {
+        buffer.extend_from_slice(b"\x1b[6");
+        return None;
+    }
+    if !is_cell_size_prefix(buffer) {
+        return None;
+    }
+    if interrupted_cell_size_report(buffer, byte) {
+        buffer.clear();
+        return None;
+    }
+    buffer.push(byte);
+    if is_cell_size_prefix(buffer) && (byte == b';' || byte.is_ascii_digit()) {
+        return None;
+    }
+    let report = parse_cell_size_report(buffer);
+    buffer.clear();
+    report
+}
+
 // xterm.js can report ESC [ < 16 ; NaN ; NaN m when a link opens and
 // detaches the terminal during mouseup. CSI would normally end at the first
 // 'N'. Extend the frame only while it still looks like an SGR mouse report.

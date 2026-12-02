@@ -284,15 +284,7 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
                         b'u' => return parse_csi_u_encoded_key_code(buffer),
                         b'R' => return parse_csi_cursor_position(buffer),
                         b't' if buffer.starts_with(b"\x1b[6;") => {
-                            let fields = std::str::from_utf8(&buffer[4..buffer.len() - 1])
-                                .ok()
-                                .and_then(|fields| fields.split_once(';'))
-                                .and_then(|(height, width)| {
-                                    Some((width.parse::<u16>().ok()?, height.parse::<u16>().ok()?))
-                                });
-                            return Ok(fields.map(|(width, height)| {
-                                InternalEvent::Event(Event::CellSize(width, height))
-                            }));
+                            return Ok(parse_cell_size_report(buffer));
                         }
                         _ => return parse_csi_modifier_key_code(buffer),
                     }
@@ -330,10 +322,23 @@ pub(crate) fn matches_sgr_parameters(params: &[u8], complete: bool) -> bool {
     fields.next().is_none_or(<[u8]>::is_empty) && fields.next().is_none()
 }
 
+pub(crate) fn parse_cell_size_report(buffer: &[u8]) -> Option<InternalEvent> {
+    let fields = buffer.strip_prefix(b"\x1b[6;")?.strip_suffix(b"t")?;
+    let (height, width) = std::str::from_utf8(fields).ok()?.split_once(';')?;
+    Some(InternalEvent::Event(Event::CellSize(
+        width.parse().ok()?,
+        height.parse().ok()?,
+    )))
+}
+
+pub(crate) fn is_cell_size_prefix(buffer: &[u8]) -> bool {
+    buffer == b"\x1b[6" || buffer.starts_with(b"\x1b[6;")
+}
+
 /// A truncated cell report must not absorb the start of another input sequence or a key.
 /// Keep the ambiguous modified PageDown prefix (CSI 6; modifier ~) on its normal path.
 pub(crate) fn interrupted_cell_size_report(buffer: &[u8], next: u8) -> bool {
-    if buffer != b"\x1b[6" && !buffer.starts_with(b"\x1b[6;") {
+    if !is_cell_size_prefix(buffer) {
         return false;
     }
     // Before the first semicolon, 6 can be xterm's Ctrl+Shift modifier.

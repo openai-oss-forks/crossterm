@@ -16,7 +16,9 @@ use crate::event::Event;
 use crate::event::timeout::PollTimeout;
 use filedescriptor::{POLLIN, poll, pollfd};
 
-use super::{DiscardedSequence, SGR_MOUSE, advance_sgr_mouse};
+use super::{
+    DiscardedSequence, advance_discarded_cell_report, advance_sgr_mouse, retain_report_prefix,
+};
 use crate::event::InputDiscardStatus;
 use crate::event::source::ReadGoal;
 #[cfg(feature = "event-stream")]
@@ -378,8 +380,7 @@ impl Parser {
                 self.discarded_sequence = Some(DiscardedSequence::Ss3);
             }
         }
-        // Retain the parameters so a delayed NaN still belongs to this report.
-        if !self.buffer.starts_with(SGR_MOUSE) {
+        if !retain_report_prefix(&self.buffer) {
             self.buffer.clear();
         }
         self.internal_events
@@ -409,6 +410,11 @@ impl Parser {
                 continue;
             }
             if let Some(discarded_sequence) = self.discarded_sequence {
+                if let Some(report) =
+                    advance_discarded_cell_report(&mut self.buffer, discarded_sequence, *byte)
+                {
+                    self.internal_events.push_back(report);
+                }
                 self.discarded_sequence = match discarded_sequence {
                     DiscardedSequence::PasteStart(matched)
                         if *byte == BRACKETED_PASTE_START[matched] =>
